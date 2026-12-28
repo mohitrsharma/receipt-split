@@ -106,7 +106,15 @@ function extract(text){
  }flush();return {found,left}
 }
 function readPage(raw){
- const text=raw.replace(/[\uFEFF\u200b]/g,'').split(/\r?\n/).map(l=>l.trim()).filter(Boolean).join('\n');
+ // Preserve line boundaries while normalizing browser clipboard whitespace.
+ const text=raw.replace(/[\uFEFF\u200b\u200e\u200f]/g,'').split(/[\r\n\u2028\u2029]+/)
+  .map(line=>line.trim().replace(/\s+/g,' ').replace(/\$ +(?=\d)/g,'$')
+   .replace(/^(?:qty\.?|quantity)\s*:?\s*(\d+(?:\.\d+)?)\s*(?=\$|$)/i,(_,q)=>'Qty '+q+'\n')
+   .replace(/^(\$[\d,]+\.\d\d)\s+\$[\d,]+\.\d\d\s*(?:ea\.?|each)$/i,'$1')
+   .replace(/^((?:sales )?tax(?:es)?|savings|(?:order |grand )?total|payment methods?)\s*:\s*/i,'$1 ')
+   .replace(/^(\d+) items? unavailable\b/i,'$1 unavailable items')
+   .replace(/^Order (?:number|no\.?)\s*:?\s*#?\s*/i,'Order# ')
+   .trim()).filter(Boolean).join('\n');
  let ids=[...new Set([...text.matchAll(/^Order\s*#\s*([\d-]+)/gim)].map(m=>m[1]))];
  // Parse repeated copies independently so inconsistent versions cannot be combined.
  const pages=text.split(/(?=^[a-z]+ \d+, \d{4} order$)/im).filter(page=>/^[a-z]+ \d+, \d{4} order$/im.test(page));
@@ -116,19 +124,26 @@ function readPage(raw){
   if(!copies.every(order=>same(order,copies[0])))throw Error('Two different copies were detected. Paste only the latest receipt.');
   return copies[0]
  }
- let date=text.match(/^([a-z]+ \d+, \d{4}) order$/im), bill=text.match(/^(?:Items|Subtotal)\s*\((\d+)(?:\s+items?)?\)\s*\$([\d,.]+)/im);
+ let date=text.match(/^([a-z]+ \d+, \d{4}) order$/im), bill=text.match(/^(?:Items|Subtotal)\s*\((\d+)(?:\s+items?)?\)\s*:?\s*\$([\d,.]+)$/im);
  if(ids.length!==1||!date||!bill)throw Error('Paste one complete Walmart order with date, order number, delivered items and totals.');
  let o=blank(),dt=new Date(date[1]+' UTC');
  o.date=dt.toISOString().slice(0,10);o.label=o.date+' • '+ids[0].slice(-4);o.count=bill[1];o.gross=bill[2].replaceAll(',','');
  let footer=text.slice(bill.index).split(/^Charge history$/im)[0];
- let value=re=>footer.match(re)?.[1].replaceAll(',','');
- o.discount=value(/^Savings\n-?\$([\d,.]+)/im)||'0.00';o.tax=value(/^Tax(?:es)?\s*\$([\d,.]+)/im)||'0.00';o.paid=value(/^Total\n\$([\d,.]+)/im)||'';
+ function amount(pattern,label){
+  const matches=[...footer.matchAll(pattern)].map(m=>m[1].replaceAll(',',''));
+  if(matches.some(v=>!Number.isFinite(cents(v)))||new Set(matches.map(cents)).size>1)
+   throw Error('Unclear '+label+'. Check the receipt and paste one final amount for this field.');
+  return matches[0]||''
+ }
+ o.discount=amount(/^Savings\s*-?\s*\$([\d,.]+)$/gim,'savings')||'0.00';
+ o.tax=amount(/^(?:sales )?tax(?:es)?\s*\$([\d,.]+)$/gim,'tax')||'0.00';
+ o.paid=amount(/^(?:grand |order )?total\s*\$([\d,.]+)$/gim,'total');
  // A subtotal-only receipt may show savings already included in this price.
  if(/^Subtotal/i.test(bill[0]) && cents(o.gross)+cents(o.tax)===cents(o.paid) && cents(o.discount)>0)
   o.gross=((cents(o.gross)+cents(o.discount))/100).toFixed(2);
  let pay=text.slice(0,bill.index).split(/^Payment methods?\s*$/im);
  if(pay.length===2){
- const cards=[...pay[1].matchAll(/\bending\s+in\s*[:•*\s]*(\d{4})\b/gi)];
+ const cards=[...pay[1].matchAll(/(?:\bending(?: in)?[ :•*x-]*|[•*x]{2,}[ -]*)(\d{4})\b/gi)];
  if(cards.length===1&&!/gift card|split payment|walmart cash|paypal|ebt/i.test(pay[1])){
  o.payer=cards[0][1]===suffix?`${A}`:`${B}`;o.auto=true
  }}
@@ -140,18 +155,34 @@ function readPage(raw){
   const excluded=m[2].match(/^(\d+)\s+unavailable items?\b/im);
   if(excluded)unavailable+=Number(excluded[1]);
   const products=excluded?m[2].slice(0,excluded.index):m[2];
-  for(let chunk of products.split(/^(?:Add to cart|Review item|Item reviewed|Buy again)$/im)){
-   let lines=chunk.split('\n').map(x=>x.trim()).filter(x=>x&&!/^(?:Want to see what was substituted|View$|\d+ (?:substituted|shopped|weight adjusted)|Substitution$|Multipack Quantity|Requested weight|[\d.]+¢\/|\$[\d.]+\s*\/)/i.test(x));
-   if(!lines.length)continue;
-   let qty=lines.find(x=>/^Qty\s*:?\s*\d/i.test(x)),weight=lines.find(x=>/^Final weight/i.test(x));
-   if(!qty&&!weight&&!(m[1]==='1'&&lines.length===1))continue;
-   let name=lines[0];if(!/[a-z]/i.test(name)||/^(Qty |Final weight|Was |\$)/i.test(name))continue;
-   let vals=lines.slice(0,lines.findIndex(x=>/^Was\s/i.test(x))<0?lines.length:lines.findIndex(x=>/^Was\s/i.test(x))).filter(x=>/^\$[\d,]+\.\d\d$/.test(x));
-   o.items.push({name:name+(weight?' • '+weight:''),qty:qty?.match(/[\d.]+/)[0]||'1',price:vals.length===1?vals[0].replace(/[$,]/g,''):'',owner:''})
+  // Product names and charged amounts survive even when action buttons disappear.
+  let names=[],qty='',weight='',prices=[],oldPrice=false;
+  function flush(){
+   if(qty||weight||prices.length||(names.length&&m[1]==='1')){
+    if(names.length!==1||!/[a-z]/i.test(names[0])||/^(review|rate |add to |view |your |buy |already |item reviewed|\$)/i.test(names[0]))
+     throw Error('Check the product name near delivered row '+(o.items.length+1)+'. Remove unrelated labels or expand the item before pasting again.');
+    o.items.push({name:names[0]+(weight?' • '+weight:''),qty:qty||'1',price:prices.length===1?prices[0]:'',owner:''});
+   }
+   names=[];qty='';weight='';prices=[];oldPrice=false
   }
+  for(const line of products.split('\n')){
+   if(!line)continue;
+   if(/^(?:add to cart|review item|item reviewed|already reviewed|write a review|buy again|rate this item|review this item)$/i.test(line)){flush();continue}
+   if(/^(?:Want to see what was substituted|View$|\d+ (?:substituted|shopped|weight adjusted)|Substitution$|Your preference$|Multipack Quantity|Requested weight|(?:Actual Color|Color|Flavor|Size|Style|Count|Pattern):|[\d.]+¢\s*\/|\$[\d.]+\s*\/|\$[\d,.]+ (?:ea\.?$|each$|from savings)|\d+$)/i.test(line))continue;
+   const q=line.match(/^Qty (\d+(?:\.\d+)?)$/i);
+   if(q){if(qty)throw Error('Two quantities found for one product. Check the item list.');qty=q[1];continue}
+   if(/^Final weight/i.test(line)){weight=line;continue}
+   if(/^Was\s*\$/i.test(line)){oldPrice=true;continue}
+   const price=line.match(/^\$([\d,]+\.\d\d)$/);
+   if(price){if(!oldPrice)prices.push(price[1].replaceAll(',',''));continue}
+   if(prices.length||qty||weight)flush();
+   names.push(line)
+  }
+  flush();
   if(o.items.length===start)throw Error('Expand all delivery sections and copy the page again. No products were recognized in one section.');
  }
  if(unavailable && delivered+unavailable===Number(o.count))o.count=String(delivered);
+ if(delivered!==Number(o.count))throw Error('Delivery sections show '+delivered+' units but the receipt expects '+o.count+'. Expand every shipment and check unavailable items.');
  if(!o.items.length)throw Error('No delivered items found. Expand the item lists before copying.');
  return o
 }
@@ -165,20 +196,59 @@ function estimate(){
  return ok?{row:missing[0],price:(gap/100).toFixed(2)}:null
 }
 $('guess').onclick=()=>{let g=estimate();if(g){g.row.price=g.price;g.row.inferred=true;table();change()}};
+function previewOrder(o){
+ const dialog=document.createElement('dialog');
+ dialog.id='importPreview';
+ dialog.style.cssText='width:min(640px,94vw);max-height:90vh;overflow:auto;border:0;border-radius:16px;color:#183a35;padding:22px';
+ const el=(tag,txt,parent=dialog)=>{let node=document.createElement(tag);node.textContent=txt;parent.append(node);return node};
+ const c=calc(o),warnings=[];
+ el('h2','Review before sharing');
+ el('b',o.label+' · '+(o.payer?'Paid by '+o.payer:'Check payer'));
+ el('p',o.items.length+' products · '+c.q+' units · '+money(c.p)+' charged');
+ if(!o.payer)warnings.push('Select the payer after import.');
+ if(c.q!==Number(o.count))warnings.push('Expected '+o.count+' delivered units. Check the quantities.');
+ if(c.gap)warnings.push('Product amounts differ from the subtotal by '+money(Math.abs(c.gap))+'. Check for missing or repeated items.');
+ if(cents(o.gross)-cents(o.discount)+c.t!==c.p)warnings.push('The subtotal and tax do not match the charge. Check discounts, fees, tips or refunds.');
+ const missing=o.items.filter(r=>!r.price);
+ if(missing.length)warnings.push('Verify line prices for '+missing.map(r=>r.name).join(', ')+'.');
+ const note=el('div',warnings.length?warnings.join(' '):'Product quantities and totals match. Check names and prices before sharing.');
+ note.className='note'+(warnings.length?'':' ok');
+ const items=el('div','');items.style.cssText='max-height:36vh;overflow:auto;border-block:1px solid #c8d5cf';
+ for(const r of o.items){
+  const row=el('div','',items);row.style.cssText='display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #edf1ef';
+  el('span',r.qty+' × '+r.name,row);el('b',r.price?money(cents(r.price)):'Check price',row).style.whiteSpace='nowrap';
+  if(!r.price)row.style.background='#fff3d9'
+ }
+ el('p','Subtotal '+money(cents(o.gross)-cents(o.discount))+' · Shared tax '+money(c.t)+' · Total '+money(c.p)).style.marginTop='12px';
+ const label=el('label',' I checked the delivery address and want to share this order.');
+ const check=document.createElement('input');check.type='checkbox';check.id='previewCheck';label.prepend(check);
+ const bar=el('div','');bar.className='bar';bar.style.marginTop='16px';
+ const cancel=el('button','Cancel',bar),save=el('button',warnings.length?'Import draft for review':'Import order',bar);
+ save.id='previewSave';save.className='primary';save.disabled=true;check.onchange=()=>save.disabled=!check.checked;
+ cancel.onclick=()=>dialog.close();
+ save.onclick=()=>{
+  if(!check.checked||!active)return;
+  if(conflict){dialog.close();$('msg').textContent='Resolve the sync conflict before importing.';return}
+  if(orders.some(x=>x.label===o.label)){dialog.close();$('msg').textContent='This order was already imported.';return}
+  o.address=true;
+  if(!cur().items.length&&!cur().label&&!cur().paid)orders[idx]=o;else{orders.push(o);idx=orders.length-1}
+  dialog.close();dirty=true;render();$('msg').textContent='Imported '+o.label+'. '+warnings.join(' ');
+ };
+ dialog.onclose=()=>dialog.remove();document.body.append(dialog);dialog.showModal();
+}
+$('parse').textContent='Preview import';
 $('parse').onclick=()=>{
  let raw=$('paste').value;
- if(/Order\s*#|Payment method|items? delivered|Purchase history|Skip to Main Content/im.test(raw)){
+ if(/Order\s*(?:#|number|no\.)|Payment method|items? delivered|Purchase history|Skip to Main Content/im.test(raw)){
  $('paste').value='';
  try{
  let o=readPage(raw);
  if(orders.some(x=>x.label===o.label))throw Error('This date and order ending are already loaded. Select that order above.');
- if(!confirm('Share with both members? Import '+o.label+' with '+o.items.length+' product rows ('+o.count+' expected units), total $'+o.paid+'? Payer: '+(o.payer||'check manually')+'. Confirm that you checked the delivery address on Walmart and it is yours.'))return;
- o.address=true;
- if(!cur().items.length&&!cur().label&&!cur().paid)orders[idx]=o;else{orders.push(o);idx=orders.length-1}
- dirty=true;render();$('msg').textContent='Imported '+o.label+'. Check quantities, prices, fees and taxes before confirming.';
+ previewOrder(o);
  }catch(e){$('msg').textContent=e.message}return
  }
- if(!allowed())return;let {found,left}=extract(raw);cur().items.push(...found);$('paste').value=left.join('\n');$('msg').textContent=found.length+' rows added. '+left.length+' unmatched blocks remain. Review all prices.';table();change()
+ if(!allowed())return;let {found,left}=extract(raw);
+ if(found.length&&!confirm('Add these lines to the current shared order?\n'+found.map(r=>r.qty+' × '+r.name+' $'+r.price).join('\n')))return;cur().items.push(...found);$('paste').value=left.join('\n');$('msg').textContent=found.length+' rows added. '+left.length+' unmatched blocks remain. Review all prices.';table();change()
 };
 $('clear').onclick=()=>{$('paste').value=$('msg').textContent=''};
 function download(name,data,type){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
