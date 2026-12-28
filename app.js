@@ -108,13 +108,24 @@ function extract(text){
 function readPage(raw){
  const text=raw.replace(/[\uFEFF\u200b]/g,'').split(/\r?\n/).map(l=>l.trim()).filter(Boolean).join('\n');
  let ids=[...new Set([...text.matchAll(/^Order\s*#\s*([\d-]+)/gim)].map(m=>m[1]))];
- let date=text.match(/^([a-z]+ \d+, \d{4}) order$/im), bill=text.match(/^Items\s*\((\d+)\)\n\$([\d,.]+)/im);
+ // Parse repeated copies independently so inconsistent versions cannot be combined.
+ const pages=text.split(/(?=^[a-z]+ \d+, \d{4} order$)/im).filter(page=>/^[a-z]+ \d+, \d{4} order$/im.test(page));
+ if(pages.length>1){
+  if(ids.length!==1)throw Error('Paste one order at a time.');
+  const copies=pages.map(readPage);
+  if(!copies.every(order=>same(order,copies[0])))throw Error('Two different copies were detected. Paste only the latest receipt.');
+  return copies[0]
+ }
+ let date=text.match(/^([a-z]+ \d+, \d{4}) order$/im), bill=text.match(/^(?:Items|Subtotal)\s*\((\d+)(?:\s+items?)?\)\s*\$([\d,.]+)/im);
  if(ids.length!==1||!date||!bill)throw Error('Paste one complete Walmart order with date, order number, delivered items and totals.');
  let o=blank(),dt=new Date(date[1]+' UTC');
  o.date=dt.toISOString().slice(0,10);o.label=o.date+' • '+ids[0].slice(-4);o.count=bill[1];o.gross=bill[2].replaceAll(',','');
  let footer=text.slice(bill.index).split(/^Charge history$/im)[0];
  let value=re=>footer.match(re)?.[1].replaceAll(',','');
  o.discount=value(/^Savings\n-?\$([\d,.]+)/im)||'0.00';o.tax=value(/^Tax(?:es)?\s*\$([\d,.]+)/im)||'0.00';o.paid=value(/^Total\n\$([\d,.]+)/im)||'';
+ // A subtotal-only receipt may show savings already included in this price.
+ if(/^Subtotal/i.test(bill[0]) && cents(o.gross)+cents(o.tax)===cents(o.paid) && cents(o.discount)>0)
+  o.gross=((cents(o.gross)+cents(o.discount))/100).toFixed(2);
  let pay=text.slice(0,bill.index).split(/^Payment methods?\s*$/im);
  if(pay.length===2){
  const cards=[...pay[1].matchAll(/\bending\s+in\s*[:•*\s]*(\d{4})\b/gi)];
@@ -122,9 +133,14 @@ function readPage(raw){
  o.payer=cards[0][1]===suffix?`${A}`:`${B}`;o.auto=true
  }}
  if(!o.paid)throw Error('The final total is missing. Copy the whole order again.');
+ let delivered=0, unavailable=0;
  for(let m of text.slice(0,bill.index).matchAll(/^(\d+) items? delivered\n([\s\S]*?)(?=^How can we help\?|^More from this order|^Tell others what you thought|^Delivery from store|^Payment method|^Address|^\d+ items? delivered|(?![\s\S]))/gim)){
   let start=o.items.length;
-  for(let chunk of m[2].split(/^(?:Add to cart|Review item|Buy again)$/im)){
+  delivered+=Number(m[1]);
+  const excluded=m[2].match(/^(\d+)\s+unavailable items?\b/im);
+  if(excluded)unavailable+=Number(excluded[1]);
+  const products=excluded?m[2].slice(0,excluded.index):m[2];
+  for(let chunk of products.split(/^(?:Add to cart|Review item|Item reviewed|Buy again)$/im)){
    let lines=chunk.split('\n').map(x=>x.trim()).filter(x=>x&&!/^(?:Want to see what was substituted|View$|\d+ (?:substituted|shopped|weight adjusted)|Substitution$|Multipack Quantity|Requested weight|[\d.]+¢\/|\$[\d.]+\s*\/)/i.test(x));
    if(!lines.length)continue;
    let qty=lines.find(x=>/^Qty\s*:?\s*\d/i.test(x)),weight=lines.find(x=>/^Final weight/i.test(x));
@@ -135,6 +151,7 @@ function readPage(raw){
   }
   if(o.items.length===start)throw Error('Expand all delivery sections and copy the page again. No products were recognized in one section.');
  }
+ if(unavailable && delivered+unavailable===Number(o.count))o.count=String(delivered);
  if(!o.items.length)throw Error('No delivered items found. Expand the item lists before copying.');
  return o
 }
@@ -155,7 +172,7 @@ $('parse').onclick=()=>{
  try{
  let o=readPage(raw);
  if(orders.some(x=>x.label===o.label))throw Error('This date and order ending are already loaded. Select that order above.');
- if(!confirm('Share with both members? Import '+o.label+' with '+o.items.length+' product rows? Payer: '+(o.payer||'check manually')+'. Confirm that you checked the delivery address on Walmart and it is yours.'))return;
+ if(!confirm('Share with both members? Import '+o.label+' with '+o.items.length+' product rows ('+o.count+' expected units), total $'+o.paid+'? Payer: '+(o.payer||'check manually')+'. Confirm that you checked the delivery address on Walmart and it is yours.'))return;
  o.address=true;
  if(!cur().items.length&&!cur().label&&!cur().paid)orders[idx]=o;else{orders.push(o);idx=orders.length-1}
  dirty=true;render();$('msg').textContent='Imported '+o.label+'. Check quantities, prices, fees and taxes before confirming.';
