@@ -11,7 +11,7 @@ function calc(o){
  let sum=0,weight=0,q=0,valid=true,assigned=true;
  for(let r of o.items){let a=cents(r.price);sum+=a||0;q+=Number(r.qty);valid&&=!!r.name.trim()&&a>=0&&Number(r.qty)>0&&Number.isFinite(+r.qty);assigned&&=owners.indexOf(r.owner)>0;weight+=a*({[A]:2,Shared:1}[r.owner]||0)}
  let gap=g-(o.basis==='net'?d:0)-sum,reason='';
- if(!o.address)reason='Confirm your delivery address above.';
+ if(o.kind!=='expense'&&!o.address)reason='Confirm your delivery address above.';
  else if(![`${A}`,`${B}`].includes(o.payer))reason='Select the payer above. No single card was identified.';
  else if(!o.date)reason='Check the order date in receipt details.';
  else if(!o.label.trim()||orders.some(x=>x!==o&&x.label.trim().toLowerCase()===o.label.trim().toLowerCase()))reason='Use a unique order label.';
@@ -79,6 +79,7 @@ function ledger(a){
  row(['Balanced orders','',total('p'),total('m'),total('f'),ready.length+' of '+included.length])
 }
 function summary(){estimate();
+ editExpense.hidden=cur().kind!=='expense'||cur().items.length!==1||cur().items[0].qty!=='1'||cents(cur().discount)!==0||cents(cur().extra)!==0;
  let a=orders.map(calc),c=a[idx],done=a.filter(x=>!x.reason),count=done.length;
  for(let [id,key] of [['total','p'],['mine','m'],['friend','f']])$(id).textContent=count?money(done.reduce((s,x)=>s+x[key],0)):'—';
  let mp=done.reduce((a,c)=>a+c.m+c.net,0),sp=done.reduce((a,c)=>a+c.f-c.net,0);
@@ -123,7 +124,9 @@ function render(){
  refreshNav();
  for(let k of [...Object.keys(fields),'basis'])$(k).value=cur()[k];
  for(let k of ['address','verified'])$(k).checked=cur()[k];
- $('source').textContent=cur().pdfNote||'Import PDFs or paste an order in step 2.';
+ const expense=cur().kind==='expense';
+ $('address').closest('label').hidden=expense;
+ $('source').textContent=expense?'Manual expense · '+cur().label:cur().pdfNote||'Import PDFs or paste an order in step 2.';
  $('paste').value=$('msg').textContent='';table()
 }
 $('address').onchange=()=>{cur().address=$('address').checked;change()};
@@ -132,7 +135,7 @@ $('basis').onchange=()=>{cur().basis=$('basis').value;change()};
 $('nav').onchange=()=>{idx=+$('nav').value;render()};
 $('add').onclick=()=>{idx=orders.findIndex(o=>!hasOrder(o));if(idx===-1){orders.push(blank());idx=orders.length-1}render()};
 $('remove').onclick=()=>{if(confirm('Delete this order for both people?')){orders.splice(idx,1);if(!orders.length)orders.push(blank());idx=0;dirty=true;render()}};
-function allowed(){if(cur().address)return true;alert('First confirm that the order is yours.');return false}
+function allowed(){if(cur().kind==='expense'||cur().address)return true;alert('First confirm that the order is yours.');return false}
 $('manual').onclick=()=>{if(allowed()){cur().items.push({name:'',qty:'1',price:'',owner:owners[0]});table();change();$('rows').lastChild.querySelector('input').focus()}};
 function extract(text){
  let found=[],left=[],block=[];
@@ -646,3 +649,69 @@ $('pdfFiles').onchange=async e=>{
   if(active)batchReview([...ready.values()].sort((a,b)=>a.date.localeCompare(b.date)),errors)
  }finally{$('choosePDF').disabled=false}
 };
+
+// One statement charge uses the same ledger, review and backup format as an order.
+const addExpense=document.createElement('button'),editExpense=document.createElement('button');
+addExpense.id='addExpense';addExpense.textContent='+ Add expense';addExpense.className='primary';
+editExpense.id='editExpense';editExpense.textContent='Edit expense';editExpense.hidden=true;
+$('add').before(addExpense);$('source').after(editExpense);
+addExpense.onclick=()=>expenseDialog();
+editExpense.onclick=()=>expenseDialog(structuredClone(cur()));
+function expenseDialog(old){
+ const d=document.createElement('dialog');
+ d.style.cssText='width:min(460px,94vw);max-height:90dvh;overflow:auto;padding:22px;border:0;border-radius:18px;color:#183a35';
+ d.setAttribute('aria-labelledby','expenseHeading');
+ d.innerHTML=`<h2 id="expenseHeading">Add expense</h2>
+ <p>Enter one purchase from your statement. Leave out card numbers and account details.</p>
+ <label>Merchant or description<input id="exName" maxlength="100" placeholder="Coffee, rent, train tickets…" required></label>
+ <label>Date<input id="exDate" type="date" required></label>
+ <div class="bar"><label>Final amount ($)<input id="exTotal" inputmode="decimal" placeholder="0.00" required></label>
+ <label>Included tax ($, optional)<input id="exTax" inputmode="decimal" placeholder="0.00"></label></div>
+ <div class="bar"><label>Paid by<select id="exPayer" required></select></label>
+ <label>Goes to<select id="exOwner"></select></label></div>
+ <p>Shared splits the purchase equally. Any tax you enter is already in the amount and always split equally.</p>
+ <p id="exPreview" role="status" style="font-weight:bold"></p>
+ <p>Saving includes this expense in your shared balance immediately.</p>
+ <div class="bar"><button id="exCancel">Cancel</button><button class="primary" id="exSave">Save expense</button></div>`;
+ document.body.append(d);
+ d.onclose=()=>d.remove();
+ d.querySelectorAll('input,select').forEach(n=>n.style.cssText='display:block;width:100%;margin:4px 0 12px');
+ d.querySelectorAll('.bar label').forEach(n=>n.style.cssText='flex:1 1 140px;min-width:0');
+ const now=new Date();
+ $('exDate').value=old?.date||new Date(now-now.getTimezoneOffset()*60000).toISOString().slice(0,10);
+ $('exPayer').add(new Option('Choose payer',''));
+ for(const name of [A,B])$('exPayer').add(new Option(name,name));
+ for(const name of ['Shared',A,B])$('exOwner').add(new Option(name,name));
+ if(old){
+  $('expenseHeading').textContent='Edit expense';
+  $('exName').value=old.items[0].name;$('exTotal').value=old.paid;$('exTax').value=old.tax;
+  $('exPayer').value=old.payer;$('exOwner').value=old.items[0].owner||'Shared';
+ }
+ function draft(){
+  const name=$('exName').value.trim(),date=$('exDate').value,payer=$('exPayer').value,owner=$('exOwner').value;
+  const parse=v=>cents(v.trim().replace(/^\$\s*/,'').replace(/^(\d{1,3}(?:,\d{3})+)(\.\d{1,2})?$/,s=>s.replaceAll(',','')).replace(/^\./,'0.'));
+  const p=parse($('exTotal').value),t=parse($('exTax').value.trim()||'0');
+  const note=$('exPreview'),save=$('exSave');
+  save.disabled=true;
+  if(!(p>0)){note.textContent='Enter a positive charge with up to two decimal places.';return}
+  if(!(t>=0&&t<p)){note.textContent='Included tax must be zero or more and below the final amount.';return}
+  if(!date||!name||!payer){note.textContent='Enter the description, date and payer.';return}
+  const base=date+' • '+name,gross=((p-t)/100).toFixed(2);
+  let label=base,i=2;
+  while(orders.some(x=>x!== (old?cur():null)&&x.label.trim().toLowerCase()===label.toLowerCase()))label=base+' ('+(i++)+')';
+  const o={...blank(),kind:'expense',label,date,payer,verified:true,count:'1',gross,tax:(t/100).toFixed(2),paid:(p/100).toFixed(2),items:[{name,qty:'1',price:gross,owner}]};
+  const c=calc(o);
+  note.textContent=A+' '+money(c.m)+' · '+B+' '+money(c.f)+' — '+settle(c.net);
+  save.disabled=false;return o
+ }
+ $('exCancel').onclick=()=>d.close();
+ $('exSave').onclick=()=>{
+  const o=draft();if(!o)return;
+  if(!active||manual||conflict||old&&!same(old,cur())){alert('Check the latest order and sync status before trying again.');return}
+  if(orders.some(x=>(!old||x!==cur())&&x.date===o.date&&cents(x.paid)===cents(o.paid)&&x.payer===o.payer)&&!confirm('Same date, payer and amount already saved. Is this a separate expense?'))return;
+  if(!old){idx=orders.findIndex(x=>same(x,blank()));if(idx<0)idx=orders.length}
+  const paste=$('paste').value;
+  orders[idx]=o;dirty=true;d.close();render();$('paste').value=paste;splitButton.onclick();
+ };
+ d.oninput=draft;draft();d.showModal()
+}
