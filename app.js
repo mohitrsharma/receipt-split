@@ -25,19 +25,58 @@ function calc(o){
  let m=sum?Math.round((p-t)*weight/(2*sum))+mt:0;
  return {t,mt,st,ready:!reason||reason.startsWith("Review and confirm"),p,m,f:p-m,net:o.payer===`${A}`?p-m:-m,sum,gap,q,reason}
 }
+// A preview uses assigned line prices and tax. Never force a receipt discrepancy into either share.
+function previewSplit(o,c){
+ let a=0,b=0,shared=0,open=0,missing=0,unassigned=0;
+ for(const r of o.items){
+  const n=cents(r.price);
+  if(!r.owner)unassigned++;
+  if(!(n>=0)){missing++;continue}
+  if(r.owner===A)a+=n;
+  else if(r.owner===B)b+=n;
+  else if(r.owner==='Shared')shared+=n;
+  else open+=n
+ }
+ const tax=Number.isFinite(c.t)?c.t:0;
+ const ma=Math.ceil(shared/2),mb=shared-ma;
+ const m=c.ready?c.m:a+ma+Math.round(tax/2);
+ const f=c.ready?c.f:b+mb+tax-Math.round(tax/2);
+ return {a,b,shared,open,missing,unassigned,m,f,ma,mb}
+}
+const hasOrder=o=>!!(o.items.length||o.label.trim()||o.date||o.paid||o.gross||o.count);
+function drawLive(c){
+ const o=cur(),v=previewSplit(o,c);
+ $('livePanel').hidden=!o.items.length;
+ $('liveTotals').textContent=(c.ready?'Split':'Preview')+' · '+A+' '+money(v.m)+'  /  '+B+' '+money(v.f);
+ $('liveDetails').textContent='Personal items: '+A+' '+money(v.a)+' · '+B+' '+money(v.b)+'  |  Shared items '+money(v.shared)+'  |  Tax '+(isFinite(c.t)?money(c.t):'missing')+(v.unassigned?'  |  Unassigned '+money(v.open):'')+(v.missing?'  |  Missing prices: '+v.missing:'');
+ const notes=[];
+ if(!c.ready)notes.push('Assigned prices + shared tax only. Excludes order adjustments.');
+ if(isFinite(c.gap)&&c.gap)notes.push('Items are '+money(Math.abs(c.gap))+(c.gap>0?' below ':' above ')+'the expected item total. Check prices and savings.');
+ const entered=c.sum+c.t+cents(o.extra)-(o.basis==='gross'?cents(o.discount):0);
+ const diff=entered-c.p;
+ if(isFinite(diff)&&diff)notes.push('Lines with tax and adjustments total '+money(entered)+', '+money(Math.abs(diff))+(diff>0?' above ':' below ')+money(c.p)+' charged. Check the Walmart receipt.');
+ $('detailIssue').textContent=notes.join(' ');
+ $('detailIssue').hidden=!notes.length;
+ $('fixReceipt').hidden=!(o.items.length&&!c.ready);
+}
 function ledger(a){
  const body=$('historyRows');body.replaceChildren();
  const amount=n=>Number.isFinite(n)?money(n):'—';
- const valid=a.filter(x=>Number.isFinite(x.p)),sum=valid.reduce((n,x)=>n+x.p,0);
- $('all').textContent='All orders · '+amount(sum)+(valid.length<a.length?' (missing totals excluded)':'');
+ const included=a.filter((_,i)=>hasOrder(orders[i]));
+ const valid=included.filter(x=>Number.isFinite(x.p)),sum=valid.reduce((n,x)=>n+x.p,0);
+ $('all').textContent='All orders · '+amount(sum)+(valid.length<included.length?' (missing totals excluded)':'');
  function row(values){let tr=body.insertRow();for(let v of values)tr.insertCell().textContent=v;return tr}
  orders.map((o,i)=>({o,i})).sort((a,b)=>b.o.date.localeCompare(a.o.date)).forEach(({o,i})=>{
- let x=a[i],tr=row(['',o.payer||'—',amount(x.p),x.ready?amount(x.m):'—',x.ready?amount(x.f):'—',!x.reason?'Reviewed':x.ready?'Draft':'Pending']);
+ if(!hasOrder(o))return;
+ let x=a[i],v=previewSplit(o,x),tr=row(['',o.payer||'—',amount(x.p),o.items.length?amount(v.m):'—',o.items.length?amount(v.f):'—',!x.reason?'Reviewed':x.ready?'Draft':'Preview']);
  if(idx===i)tr.className='active';
  let b=document.createElement('button');b.textContent=(o.label.startsWith(o.date)?'':o.date+' · ')+(o.label||'New order');b.onclick=()=>{idx=i;render();$('orderinfo').scrollIntoView({block:'center'})};tr.cells[0].append(b)
  });
  const ready=a.filter(x=>x.ready),total=k=>ready.length?amount(ready.reduce((n,x)=>n+x[k],0)):'—';
- row(['Allocated orders','',total('p'),total('m'),total('f'),ready.length+' of '+a.length])
+ const live=a.map((x,i)=>hasOrder(orders[i])?previewSplit(orders[i],x):null).filter(Boolean);
+ const liveSum=k=>amount(live.reduce((n,v)=>n+v[k],0));
+ row(['Live shares','','',liveSum('m'),liveSum('f'),'Includes previews']);
+ row(['Balanced orders','',total('p'),total('m'),total('f'),ready.length+' of '+included.length])
 }
 function summary(){estimate();
  let a=orders.map(calc),c=a[idx],done=a.filter(x=>!x.reason),count=done.length;
@@ -48,7 +87,8 @@ function summary(){estimate();
  $('progress').textContent=cur().items.filter(r=>r.owner).length+' of '+cur().items.length+' rows assigned';
  $('orderinfo').textContent=(cur().date||'No date yet')+'   ·   '+(isFinite(c.p)?money(c.p):'—');
  $('method').textContent=cur().auto?'Payer detected from card ending. Change if needed.':cur().payer?'Payer selected manually.':'Check the payment method. Select one payer only for a single-payer order.';
- $('pending').textContent=a.length-count;$('caption').textContent=count+' of '+a.length+' orders included. Pending orders are excluded from the settlement.';
+ const n=orders.filter(hasOrder).length;drawLive(c);
+ $('pending').textContent=n-count;$('caption').textContent=count+' of '+n+' orders included. Pending orders are excluded from the settlement.';
  $('status').className='note'+(c.reason?'':' ok');
  $('status').textContent=cur().items.length+' rows · Qty '+Number(c.q.toFixed(3))+' · Receipt count '+(cur().count||'—')+(cur().count&&+cur().count!==c.q?' (quantity differs, verify before confirming)':'')+' · Lines '+(isFinite(c.sum)?money(c.sum):'—')+' · Remaining '+(isFinite(c.gap)?money(c.gap):'—')+'. '+(c.reason||'Balanced and reviewed.');
  $('result').textContent=c.ready?(c.reason?'Preview':'Reviewed')+' · Total '+money(c.p)+` · ${A} `+money(c.m)+` · ${B} `+money(c.f)+' · '+settle(c.net):'';
@@ -60,7 +100,7 @@ function summary(){estimate();
 }
 function change(reset=true){dirty=true;if(reset)cur().verified=$('verified').checked=false;summary()}
 function inp(v,fn,title){let el=document.createElement('input');el.value=v;el.setAttribute('aria-label',title);el.oninput=()=>{fn(el.value);change()};return el}
-for(let [k,title] of Object.entries(fields)){let l=document.createElement('label');l.textContent=title;let el=inp('',v=>{cur()[k]=v;if(k==='label')$('nav').options[idx].text=v||'New order'},title);el.id=k;if(k==='date')el.type='date';l.append(el);$('fields').append(l)}
+for(let [k,title] of Object.entries(fields)){let l=document.createElement('label');l.textContent=title;let el=inp('',v=>{cur()[k]=v;if(k==='label')$('nav').selectedOptions[0].text=v||'New order'},title);el.id=k;if(k==='date')el.type='date';l.append(el);$('fields').append(l)}
 function table(){
  $('rows').replaceChildren();cur().items.forEach((r,i)=>{let tr=$('rows').insertRow();if(!r.price)tr.style.background='#fff3d9';
  for(let k of ['name','qty','price'])tr.insertCell().append(inp(r[k],v=>{r[k]=v;if(k==="price"){r.inferred=false;tr.style.background=v?"":"#fff3d9"}},k+' '+(i+1)));
@@ -75,9 +115,12 @@ for(let [id,name] of [['bulkM',1],['bulkS',2],['share',3]])$(id).onclick=()=>{
  cur().verified=$('verified').checked=false;dirty=true;table()
 };
 $('payer').onchange=()=>{cur().payer=$('payer').value;cur().auto=false;change()};
+function refreshNav(){
+ $('nav').replaceChildren();orders.forEach((o,i)=>{if(i===idx||hasOrder(o))$('nav').add(new Option(o.label||'New order',i))});$('nav').value=String(idx)
+}
 function render(){
  $('payer').value=cur().payer||'';$('receipt').open=!cur().date;
- $('nav').replaceChildren();orders.forEach((o,i)=>$('nav').add(new Option(o.label||'New order',i)));$('nav').value=idx;
+ refreshNav();
  for(let k of [...Object.keys(fields),'basis'])$(k).value=cur()[k];
  for(let k of ['address','verified'])$(k).checked=cur()[k];
  $('source').textContent='Import a full order in step 2, or restore your private backup.';
@@ -87,7 +130,7 @@ $('address').onchange=()=>{cur().address=$('address').checked;change()};
 $('verified').onchange=()=>{cur().verified=$('verified').checked;change(false)};
 $('basis').onchange=()=>{cur().basis=$('basis').value;change()};
 $('nav').onchange=()=>{idx=+$('nav').value;render()};
-$('add').onclick=()=>{orders.push(blank());idx=orders.length-1;dirty=true;render()};
+$('add').onclick=()=>{idx=orders.findIndex(o=>!hasOrder(o));if(idx===-1){orders.push(blank());idx=orders.length-1}render()};
 $('remove').onclick=()=>{if(confirm('Delete this order for both people?')){orders.splice(idx,1);if(!orders.length)orders.push(blank());idx=0;dirty=true;render()}};
 function allowed(){if(cur().address)return true;alert('First confirm that the order is yours.');return false}
 $('manual').onclick=()=>{if(allowed()){cur().items.push({name:'',qty:'1',price:'',owner:owners[0]});table();change();$('rows').lastChild.querySelector('input').focus()}};
@@ -231,7 +274,8 @@ function previewOrder(o){
   if(conflict){dialog.close();$('msg').textContent='Resolve the sync conflict before importing.';return}
   if(orders.some(x=>x.label===o.label)){dialog.close();$('msg').textContent='This order was already imported.';return}
   o.address=true;
-  if(!cur().items.length&&!cur().label&&!cur().paid)orders[idx]=o;else{orders.push(o);idx=orders.length-1}
+  const empty=orders.findIndex(x=>same(x,blank()));
+  if(empty!==-1){idx=empty;orders[idx]=o}else{orders.push(o);idx=orders.length-1}
   dialog.close();dirty=true;render();$('msg').textContent='Imported '+o.label+'. '+warnings.join(' ');
  };
  dialog.onclose=()=>dialog.remove();document.body.append(dialog);dialog.showModal();
@@ -260,7 +304,7 @@ if(confirm('Replace ALL shared orders for both people with this backup?')){order
 $('export').onclick=()=>{
  let data=[['Order','Date','Row type','Item','Qty','Line USD','Owner','Final USD',`${A} USD`,`${B} USD`,'Status','Savings USD','Tax USD','Other USD','Prices','Paid by','Settlement',`${B} owes ${A} USD (negative reverses)`,`${A} tax USD`,`${B} tax USD`]];
  const usd=n=>isFinite(n)?(n/100).toFixed(2):'';
- for(let o of orders){let c=calc(o);for(let r of o.items)data.push([o.label,o.date,r.inferred?'Item (confirmed estimate)':'Item',r.name,r.qty,usd(cents(r.price)),r.owner,'','','',c.reason?'Pending':'Reviewed']);
+ for(let o of orders){if(!hasOrder(o))continue;let c=calc(o);for(let r of o.items)data.push([o.label,o.date,r.inferred?'Item (confirmed estimate)':'Item',r.name,r.qty,usd(cents(r.price)),r.owner,'','','',c.reason?'Pending':'Reviewed']);
  data.push([o.label,o.date,'Tax','Sales tax','',usd(c.t),'Shared','','','',c.reason?'Pending':'Reviewed','','','','','','','',''+usd(c.mt),usd(c.st)]);
  data.push([o.label,o.date,'Order total','','','','',usd(c.p),c.reason?'':usd(c.m),c.reason?'':usd(c.f),c.reason||'Reviewed',usd(cents(o.discount)),usd(cents(o.tax)),usd(cents(o.extra)),o.basis,o.payer,c.reason?'':settle(c.net),c.reason?'':usd(c.net)])}
  let reviewed=orders.map(calc).filter(c=>!c.reason);
@@ -284,9 +328,20 @@ saveBar.style.cssText='position:sticky;bottom:0;z-index:2;background:#fff;border
 const splitButton=document.createElement('button'),splitNote=document.createElement('span');
 splitButton.id='saveSplit';splitButton.className='primary';
 splitNote.id='splitNote';splitNote.setAttribute('role','status');splitNote.style.cssText='flex:1;min-width:150px;font-size:14px';
-saveBar.append(splitButton,splitNote);
+const panel=document.createElement('div');panel.id='livePanel';panel.style.cssText='width:100%;background:#e6f5ef;padding:8px 12px;border-radius:10px;font-variant-numeric:tabular-nums';
+ const totals=document.createElement('div');totals.id='liveTotals';totals.style.cssText='font-weight:750;font-size:17px';totals.setAttribute('aria-live','polite');
+ const details=document.createElement('div');details.id='liveDetails';details.style.fontSize='13px';
+ panel.append(totals,details);
+ const issue=document.createElement('div');issue.id='detailIssue';issue.className='note';
+ const fix=document.createElement('button');fix.id='fixReceipt';fix.textContent='Check receipt amounts';
+ fix.onclick=()=>{$('receipt').open=true;$('receipt').scrollIntoView({block:'center'})};
+ $('status').after(issue,fix);
+ saveBar.append(panel,splitButton,splitNote);
+ const legend=$('ledger').parentElement.nextElementSibling;
+ if(legend?.tagName==='SMALL')legend.textContent='Previews use assigned prices and shared tax only. Drafts include adjustments. Only reviewed orders count toward settlement. Click a date to edit.';
+ const style=document.createElement('style');style.textContent='@media(max-height:520px){#liveDetails{display:none}}#rows input{scroll-margin-bottom:210px}';document.head.append(style);
 $('status').style.position='static';
-$('status').after(saveBar);
+fix.after(saveBar);
 $('verified').closest('label').hidden=true;
 let manual=false,failed=false,flight=null,writingNow=false;
 function saveState(){
