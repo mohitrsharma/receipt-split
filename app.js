@@ -123,7 +123,7 @@ function render(){
  refreshNav();
  for(let k of [...Object.keys(fields),'basis'])$(k).value=cur()[k];
  for(let k of ['address','verified'])$(k).checked=cur()[k];
- $('source').textContent='Import a full order in step 2, or restore your private backup.';
+ $('source').textContent=cur().pdfNote||'Import PDFs or paste an order in step 2.';
  $('paste').value=$('msg').textContent='';table()
 }
 $('address').onchange=()=>{cur().address=$('address').checked;change()};
@@ -475,4 +475,174 @@ $('auth').onsubmit=async e=>{
  $('gate').hidden=true;$('app').hidden=false;setInterval(sync,5000)
  }catch{$('notice').textContent='Sign-in or workspace access failed. Check your account and setup.';$('login').disabled=false}
  finally{$('pass').value=''}
+};
+// Local, text-based Walmart invoice reader. Return only order fields, never PDF bytes.
+function parseInvoice(points){
+ const moneyField=n=>(n/100).toFixed(2);
+ const all=points.map(p=>p[2]).join('\n');
+ const ids=[...new Set([...all.matchAll(/Order\s*#\s*([0-9-]+)/gi)].map(x=>x[1]))];
+ const date=all.match(/^([a-z]+ \d+, \d{4}) order$/im);
+ const sub=points.find(([x,y,s])=>/^subtotal\b/i.test(s));
+ if(!date||ids.length!==1||!sub)throw Error('Expected one Walmart invoice with selectable text.');
+ const o=blank();
+ o.date=new Date(date[1]+' UTC').toISOString().slice(0,10);
+ o.label=o.date+' • '+ids[0].slice(-4);o.basis='gross';
+ const prices=points.filter(([x,y,s])=>x>=810&&/^-?\$[\d,]+\.\d\d$/.test(s)).sort((p,q)=>p[1]-q[1]);
+ function cash(p){return cents(p[2].replace(/[$,]/g,''))}
+ function field(re,optional=false){
+  const labels=points.filter(([x,y,t])=>y>=sub[1]&&x<500&&re.test(t));
+  if(!labels.length&&optional)return 0;
+  const matches=prices.filter(p=>labels.some(l=>Math.abs(p[1]-l[1])<4));
+  if(matches.length!==1)throw Error('Missing or unclear invoice totals. Try pasting the order page.');
+  return cash(matches[0])
+ }
+ let gross=field(/^subtotal\b/i),discount=Math.abs(field(/^savings$/i,true)),tax=field(/^(?:sales )?tax(?:es)?$/i,true),paid=field(/^total$/i),refund=Math.abs(field(/^refund$/i,true)),tip=field(/^driver tip$/i,true);
+ const anchors=prices.filter(p=>p[1]<sub[1]);
+ if(!anchors.length)throw Error('Summary only. Paste the expanded product list instead.');
+ const groups=anchors.map(()=>[]);
+ for(const pt of points){
+  const [x,y]=pt;if(y>=sub[1]||x>=810)continue;
+  let i=0;for(let k=1;k<anchors.length;k++)if(Math.abs(y-anchors[k][1])<Math.abs(y-anchors[i][1]))i=k;
+  if(Math.abs(y-anchors[i][1])<=10)groups[i].push(pt)
+ }
+ let excluded=0,returns=[],lines=0,notes=[];
+ for(const [i,g] of groups.entries()){
+  const text=g.map(p=>p[2]).join(' '),qty=text.match(/\bQty\s*([0-9]+)\b/i)?.[1]||'1';
+  if(/\b(unavailable|cancelled|canceled)\b/i.test(text)){excluded+=Number(qty);continue}
+  const name=g.filter(([x])=>x<550).sort((a,b)=>a[1]-b[1]).map(p=>p[2]).join(' ').trim();
+  if(!name||!(/\bQty\s*\d+/i.test(text)||/weight adjusted/i.test(text)))throw Error('An item is unclear. Use the expanded order page.');
+  const amount=cash(anchors[i]);lines+=amount;
+  const item={name,qty,price:moneyField(amount),owner:''};
+  if(/\breturn(?:ed)?\b/i.test(g.filter(p=>p[0]>=550).map(p=>p[2]).join(' ')))returns.push(item);
+  else o.items.push(item)
+ }
+ if(excluded)notes.push(excluded+' unavailable or canceled units excluded.');
+ if(lines!==gross&&lines!==gross-discount)throw Error('Item prices do not match the invoice subtotal. Check the original.');
+ if(lines!==gross)o.basis='net';
+ if(refund||returns.length){
+  const returned=returns.reduce((a,r)=>a+cents(r.price),0);
+  if(!returned||!refund||refund!==returned+tax||discount)throw Error('Refund needs manual allocation. Use the order page.');
+  notes.push('Refund '+money(refund)+' removed including '+money(tax)+' tax: '+returns.map(r=>r.name).join(', ')+'.');
+  gross-=returned;tax=0
+ }
+ if(tip)notes.push('Check separately billed tip '+money(tip)+'.');
+ if(paid!==gross-discount+tax||!o.items.length)throw Error('Unrecognized charges. Check this order manually.');
+ Object.assign(o,{count:String(o.items.reduce((n,r)=>n+Number(r.qty),0)),gross:moneyField(gross),discount:moneyField(discount),tax:moneyField(tax),paid:moneyField(paid),pdfNote:notes.join(' ')});
+ const cards=[...all.matchAll(/ending in\s*(\d{4})\b/gi)];
+ if(cards.length===1){o.payer=cards[0][1]===suffix?A:B;o.auto=true}
+ return o
+}
+async function loadInvoice(file){
+ if(file.size>15000000)throw Error('File exceeds 15 MB.');
+ const lib=await import('./pdf.mjs');
+ lib.GlobalWorkerOptions.workerSrc=new URL('./pdf.worker.mjs',document.baseURI).href;
+ const task=lib.getDocument({data:await file.arrayBuffer(),isEvalSupported:false,disableFontFace:true,stopAtErrors:true});
+ try{
+  const doc=await task.promise;
+  if(doc.numPages>10)throw Error('Select one invoice per PDF.');
+  const points=[];let offset=0;
+  for(let i=1;i<=doc.numPages;i++){
+   const page=await doc.getPage(i),v=page.getViewport({scale:1});
+   const {items}=await page.getTextContent();
+   for(const t of items)if(t.str?.trim())points.push([Math.round(1000*t.transform[4]/v.width),offset+Math.round(v.height-t.transform[5]),t.str.trim()]);
+   offset+=Math.ceil(v.height)
+  }
+  return parseInvoice(points)
+ }finally{await task.destroy()}
+}
+function preparedOrder(r){
+ const o=blank();
+ for(const key of Object.keys(fields)){
+  if(typeof r[key]!=='string'||r[key].length>60)throw Error('Invalid receipt field.');
+  o[key]=r[key]
+ }
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(o.date)||!o.label.startsWith(o.date+' • ')||!/^\d{4}$/.test(o.label.split(' • ')[1]))throw Error('Invalid order date or ID.');
+ o.basis=r.basis==='gross'?'gross':'net';
+ o.payer=[A,B].includes(r.payer)?r.payer:'';
+ o.pdfNote=String(r.pdfNote||'').slice(0,500);
+ o.items=r.items.map(({name,qty,price})=>({name:String(name).slice(0,500),qty:String(qty),price:String(price),owner:''}));
+ return o
+}
+function batchReview(list,errors){
+ const dialog=document.createElement('dialog');dialog.id='batchReview';
+ dialog.style.cssText='width:min(740px,95vw);max-height:90vh;overflow:auto;border:0;border-radius:16px;color:#183a35;padding:20px';
+ const el=(tag,txt,where=dialog)=>{const n=document.createElement(tag);n.textContent=txt;where.append(n);return n};
+ el('h2','Review receipt batch');
+ el('p','Only checked orders will be shared. Choose payers here or later. Savings are split proportionally and net tax equally.');
+ const summary=el('b',''),checks=[];
+ const scroller=el('div','');scroller.style.cssText='max-height:48vh;overflow:auto;margin:12px 0';
+ if(errors.length){const box=el('details','',scroller);box.open=true;el('summary',errors.length+' skipped or needing attention',box);for(const text of errors)el('p',text,box)}
+ for(const o of list){
+  const wrap=el('div','',scroller);wrap.style.cssText='border-top:1px solid #d4e2dd;padding:10px 2px';
+  const bar=el('div','',wrap);bar.className='bar';
+  const label=el('label',' '+o.label+' · '+money(cents(o.paid)),bar),check=document.createElement('input');
+  check.type='checkbox';check.checked=true;label.prepend(check);checks.push({o,check});
+  const pay=el('select','',bar);pay.setAttribute('aria-label','Paid by for '+o.label);
+  pay.add(new Option('Choose payer',''));for(const who of [A,B])pay.add(new Option(who,who));pay.value=o.payer;
+  pay.onchange=()=>{o.payer=pay.value;o.auto=false;refresh()};
+  if(o.pdfNote)el('small',o.pdfNote,wrap);
+  const d=el('details','',wrap);el('summary',o.items.length+' products · '+o.count+' units · Savings '+money(cents(o.discount))+' · Tax '+money(cents(o.tax)),d);
+  for(const r of o.items)el('div',r.qty+' × '+r.name+' — '+money(cents(r.price)),d);
+  check.onchange=refresh
+ }
+ const ack=el('label',' I checked the delivery address of every selected invoice and want to share these orders.');
+ const agree=document.createElement('input');agree.type='checkbox';agree.id='batchConfirm';ack.prepend(agree);
+ const bar=el('div','');bar.className='bar';bar.style.marginTop='12px';
+ const cancel=el('button','Cancel',bar),add=el('button','Add selected orders',bar);add.id='batchAdd';add.className='primary';
+ function selected(){return checks.filter(c=>c.check.checked).map(c=>c.o)}
+ function refresh(){
+  let group=selected();summary.textContent=group.length+' selected · '+money(group.reduce((a,o)=>a+cents(o.paid),0))+' · '+group.filter(o=>!o.payer).length+' need a payer';
+  add.disabled=!agree.checked||!group.length
+ }
+ agree.onchange=refresh;refresh();
+ cancel.onclick=()=>dialog.close();dialog.onclose=()=>dialog.remove();
+ add.onclick=()=>{
+  if(!active||conflict||!agree.checked){dialog.close();return}
+  const fresh=selected().filter(o=>!orders.some(x=>x.label===o.label));
+  dialog.close();
+  if(!fresh.length){$('batchMessage').textContent='All selected orders are already saved.';return}
+  for(const o of fresh){o.address=true;const slot=orders.findIndex(x=>same(x,blank()));if(slot<0)orders.push(o);else orders[slot]=o}
+  idx=orders.indexOf(fresh[0]);dirty=true;render();
+  $('batchMessage').textContent='Added '+fresh.length+' new drafts. Check the save status above. Select an order in history to assign items.';
+ };
+ document.body.append(dialog);dialog.showModal()
+}
+const batchBox=document.createElement('div');batchBox.className='note ok';
+batchBox.innerHTML='<b>Import Walmart invoices</b><p>Choose multiple itemized PDFs or a prepared order batch (.json). Files are read on this device. Existing orders are skipped. Check the address on each PDF before sharing.</p><button id="choosePDF" class="primary">Upload PDFs or batch</button><input type="file" id="pdfFiles" multiple accept=".pdf,.json" hidden><p id="batchMessage" role="status"></p>';
+$('paste').closest('section').querySelector('h2').after(batchBox);
+$('choosePDF').onclick=()=>$('pdfFiles').click();
+$('pdfFiles').onchange=async e=>{
+ const files=Array.from(e.target.files);e.target.value='';if(!files.length)return;
+ const ready=new Map(),errors=[],ambiguous=new Set(),msg=$('batchMessage');
+ $('choosePDF').disabled=true;
+ function accept(o){
+  if(orders.some(x=>x.label===o.label)){errors.push(o.label+' already saved. Left unchanged.');return}
+  const c=calc({...o,address:true,payer:A,verified:true,items:o.items.map(r=>({...r,owner:'Shared'}))});
+  if(c.reason)throw Error(c.reason);
+  if(ambiguous.has(o.label))return;
+  if(ready.has(o.label)){
+   const prev=ready.get(o.label);
+   const key=r=>({...r,payer:'',pdfNote:'',auto:false});
+   if(!same(key(prev),key(o))||(o.payer&&prev.payer&&o.payer!==prev.payer)){
+    ambiguous.add(o.label);ready.delete(o.label);errors.push(o.label+' conflicting versions skipped. Choose one invoice.');return
+   }
+   if(!prev.payer&&o.payer)ready.set(o.label,o);
+   errors.push(o.label+' duplicate skipped.');return
+  }
+  ready.set(o.label,o)
+ }
+ try{
+  for(const [i,f] of files.entries()){
+   msg.textContent='Reading file '+(i+1)+' of '+files.length+'…';
+   try{
+    if(/\.json$/i.test(f.name)){
+     const data=JSON.parse(await f.text());
+     if(data.format!=='receipt-batch-v1'||!Array.isArray(data.receipts))throw Error('Choose a prepared batch. Open backup replaces all orders.');
+     for(const r of data.receipts)accept(preparedOrder(r))
+    }else accept(await loadInvoice(f))
+   }catch(err){errors.push(f.name+' — '+err.message)}
+  }
+  msg.textContent=ready.size+' new orders found. '+errors.length+' skipped or needing review.';
+  if(active)batchReview([...ready.values()].sort((a,b)=>a.date.localeCompare(b.date)),errors)
+ }finally{$('choosePDF').disabled=false}
 };

@@ -19,3 +19,9 @@ Updates save after a short delay and other active tabs poll every five seconds. 
 Independent assignments to different products can merge. If two people change the same product differently or make incompatible edits, sync pauses. Download the local draft, reload the latest version and reapply the edits. Restoring a draft as a full backup would overwrite the other person's changes.
 
 The bundled browser client is @supabase/supabase-js 2.121.0 (see SUPABASE-LICENSE.txt). No build step is needed.
+
+## Invoice import
+
+Upload one or several text-based itemized Walmart invoice PDFs in step 2. The browser uses the bundled Mozilla PDF.js 5.4.624 modules under the Apache 2.0 license (see PDFJS-LICENSE.txt). It reads text and column positions on the device. Original documents are never uploaded to the workspace. Scans, summary-only PDFs, and layouts that cannot be reconciled need manual review. Use one order per file.
+
+You can also add a prepared receipt-batch-v1 JSON file with this control. It only adds new drafts. Open backup is a separate operation that replaces the workspace. Review duplicate checks based on order date and final four order digits. Confirm the delivery address, missing payers, returned items and savings before sharing. With a fully refunded line plus all its tax, the importer removes that line and the refunded tax and keeps a note. Any other refund pattern needs manual review.
