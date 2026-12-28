@@ -20,7 +20,7 @@ function calc(o){
  else if(gap!==0||!sum)reason='Check missing or duplicate rows and the savings setting.';
  else if(o.count&&q!==Number(o.count))reason='Quantity differs from the invoice. Check all delivery sections.';
  else if(!assigned)reason='Assign each row to a person or Shared.';
- else if(!o.verified)reason='Review and confirm the rows below.';
+ else if(!o.verified)reason='Review and confirm with Save split.';
  let mt=Math.round(t/2),st=t-mt;
  let m=sum?Math.round((p-t)*weight/(2*sum))+mt:0;
  return {t,mt,st,ready:!reason||reason.startsWith("Review and confirm"),p,m,f:p-m,net:o.payer===`${A}`?p-m:-m,sum,gap,q,reason}
@@ -66,7 +66,7 @@ function table(){
  for(let k of ['name','qty','price'])tr.insertCell().append(inp(r[k],v=>{r[k]=v;if(k==="price"){r.inferred=false;tr.style.background=v?"":"#fff3d9"}},k+' '+(i+1)));
  let box=document.createElement('div');box.className='pick';tr.insertCell().append(box);
  for(let person of owners.slice(1)){let btn=document.createElement('button');btn.textContent=person;btn.setAttribute('aria-pressed',String(r.owner===person));
- btn.onclick=()=>{r.owner=person;for(let x of box.children)x.setAttribute('aria-pressed',String(x===btn));change()};box.append(btn)}
+ btn.onclick=()=>{if(r.owner===person)return;r.owner=person;for(let x of box.children)x.setAttribute('aria-pressed',String(x===btn));change()};box.append(btn)}
  let b=document.createElement('button');b.textContent='×';b.title='Remove row '+(i+1);b.onclick=()=>{cur().items.splice(i,1);table();change()};tr.insertCell().append(b)
  });summary()
 }
@@ -252,7 +252,7 @@ $('parse').onclick=()=>{
 };
 $('clear').onclick=()=>{$('paste').value=$('msg').textContent=''};
 function download(name,data,type){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
-$('save').onclick=()=>{download('ReceiptSplit.json',JSON.stringify(orders),'application/json');dirty=false};
+$('save').onclick=()=>{download('ReceiptSplit.json',JSON.stringify(orders),'application/json')};
 $('load').onclick=()=>$('file').click();
 $('file').onchange=async ev=>{let f=ev.target.files[0];if(!f)return;try{let list=JSON.parse(await f.text());for(let o of list){for(let r of o.items){if(r.owner==='Friend')r.owner=`${B}`;if(r.owner==='Unassigned')r.owner=''}
  if(![`${A}`,`${B}`].includes(o.payer)){o.payer='';o.verified=false}o.auto=!!o.auto}if(!Array.isArray(list)||!list.length||!list.every(o=>Object.keys(fields).every(k=>typeof o[k]==='string')&&['gross','net'].includes(o.basis)&&typeof o.address==='boolean'&&typeof o.verified==='boolean'&&Array.isArray(o.items)&&o.items.every(r=>owners.includes(r.owner)&&['name','price','qty'].every(k=>typeof r[k]==='string'))))throw Error();
@@ -278,12 +278,58 @@ const copy=x=>JSON.stringify(x);
 function stable(o){return Array.isArray(o)?o.map(stable):o&&typeof o==='object'?Object.fromEntries(Object.keys(o).sort().map(k=>[k,stable(o[k])])):o}
 const same=(a,b)=>copy(stable(a))===copy(stable(b));
 const content=()=>orders.length===1&&same(cur(),blank())?[]:orders;
+// Keep the save state visible alongside the assignment controls.
+const saveBar=document.createElement('div');
+saveBar.style.cssText='position:sticky;bottom:0;z-index:2;background:#fff;border-top:1px solid #ceddd7;padding:12px 0;display:flex;align-items:center;gap:12px;flex-wrap:wrap';
+const splitButton=document.createElement('button'),splitNote=document.createElement('span');
+splitButton.id='saveSplit';splitButton.className='primary';
+splitNote.id='splitNote';splitNote.setAttribute('role','status');splitNote.style.cssText='flex:1;min-width:150px;font-size:14px';
+saveBar.append(splitButton,splitNote);
+$('status').style.position='static';
+$('status').after(saveBar);
+$('verified').closest('label').hidden=true;
+let manual=false,failed=false,flight=null,writingNow=false;
+function saveState(){
+ const c=calc(cur());
+ splitButton.textContent=manual?'Saving…':c.ready?'Save split':'Save draft';
+ splitButton.disabled=manual||conflict||!cur().items.length;
+ let danger=conflict||failed;
+ let note=conflict?'Sync paused. Download your draft before reloading.':
+  failed?'Save not confirmed. Check your connection, retry or download a backup.':
+  manual?'Checking your selections in the shared database…':
+  dirty?'Saving changes… Keep this page open.':
+  !cur().items.length?'Import or add items to begin.':
+  !c.reason?'Split saved • Included in both people’s totals.':
+  c.ready?'Draft saved. Click Save split to confirm these amounts and update totals.':
+  'Draft saved • '+c.reason;
+ splitNote.textContent=note;splitNote.style.color=danger?'#a82a18':'#145444';
+ $('saved').textContent=note;
+}
 function persist(){
  if(!active)return;
- dirty=copy(content())!==baseline;
- $('saved').textContent=conflict?'Sync paused.':dirty?'Saving edits…':'Saved to shared workspace.';
- if(dirty&&!conflict){clearTimeout(timer);timer=setTimeout(sync,450)}
+ dirty=writingNow||copy(content())!==baseline;
+ saveState();
+ if(dirty&&!conflict&&!manual&&!syncing){clearTimeout(timer);timer=setTimeout(sync,450)}
 }
+splitButton.onclick=async()=>{
+ if(manual||conflict||!active||!cur().items.length)return;
+ const chosen=cur(),finalize=calc(chosen).ready;
+ manual=true;failed=false;clearTimeout(timer);
+ chosen.verified=$('verified').checked=finalize;
+ const expected=structuredClone(chosen);
+ summary();
+ try{
+  if(flight)await flight;
+  for(let i=0;i<3&&active&&!conflict;i++){
+   if(!same(cur(),expected))break;
+   if(!await sync(true))break;
+   if(!dirty)break;
+  }
+ }finally{
+  manual=false;
+  persist()
+ }
+};
 function show(remote){
  let label=cur().label;
  orders=remote.length?remote:[blank()];idx=Math.max(0,orders.findIndex(x=>x.label===label));
@@ -312,23 +358,49 @@ function combine(before,local,remote){
  }
  return next
 }
-async function sync(){
- if(syncing||!active||conflict)return;
+function sync(force=false){
+ if(!active||conflict||(manual&&force!==true))return;
+ if(flight)return flight;
  syncing=true;
+ flight=syncOnce(force===true).finally(()=>{
+  syncing=false;writingNow=false;flight=null;
+  if(active&&!failed)persist();
+ });
+ return flight
+}
+async function syncOnce(force){
  try{
- let outgoing=copy(content()),writing=outgoing!==baseline;
- if(!writing&&(document.hidden||document.activeElement?.matches('input:not([type=checkbox]),textarea')))return;
- let q=writing?space().update({receipts:JSON.parse(outgoing),revision:revision+1}).eq('id',1).eq('revision',revision).select('revision'):space().select('revision').eq('id',1);
- const res=await q.maybeSingle();if(res.error)throw res.error;
- if(writing&&res.data){revision=res.data.revision;baseline=outgoing;persist();return}
- if(!writing&&res.data?.revision===revision){persist();return}
- const {data,error}=await space().select('revision,receipts').eq('id',1).single();
- if(error||!data)throw error;
- let next=copy(content())===baseline?data.receipts:combine(JSON.parse(baseline),content(),data.receipts);
- if(!next){pause();return}
- revision=data.revision;baseline=copy(data.receipts);show(next)
- }catch{$('saved').textContent='Sync unavailable. Retrying. Save a backup before closing.'}
- finally{syncing=false}
+ const outgoing=copy(content()),writing=outgoing!==baseline;
+ if(!force&&!writing&&(document.hidden||document.activeElement?.matches('input:not([type=checkbox]),textarea')))return;
+ let data;
+ if(writing){
+  writingNow=true;dirty=true;
+  const res=await space().update({receipts:JSON.parse(outgoing),revision:revision+1})
+    .eq('id',1).eq('revision',revision).select('revision,receipts').maybeSingle();
+  if(res.error)throw res.error;
+  data=res.data;
+  if(data){
+   if(data.revision!==revision+1||!same(data.receipts,JSON.parse(outgoing)))throw Error('Save did not match');
+   revision=data.revision;baseline=outgoing;failed=false;
+   return true
+  }
+ }else if(!force){
+  const res=await space().select('revision').eq('id',1).maybeSingle();
+  if(res.error||!res.data)throw Error('Cannot verify revision');
+  if(res.data.revision===revision){failed=false;return true}
+ }
+ const check=await space().select('revision,receipts').eq('id',1).single();
+ if(check.error||!check.data)throw Error('Read failed');
+ data=check.data;
+ failed=false;
+ if(same(content(),data.receipts)){revision=data.revision;baseline=copy(content());return true}
+ const next=copy(content())===baseline?data.receipts:combine(JSON.parse(baseline),content(),data.receipts);
+ if(!next){pause();return false}
+ revision=data.revision;baseline=copy(data.receipts);show(next);
+ return true
+ }catch(e){
+  failed=true;dirty=writingNow||copy(content())!==baseline;saveState();return false
+ }
 }
 $('recover').onclick=()=>$('save').click();
 $('fresh').onclick=()=>{if(confirm('Discard your local draft and load the shared version?')){dirty=false;location.reload()}};
