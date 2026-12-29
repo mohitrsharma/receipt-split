@@ -83,7 +83,7 @@ function summary(){estimate();
  let a=orders.map(calc),c=a[idx],done=a.filter(x=>!x.reason),count=done.length;
  for(let [id,key] of [['total','p'],['mine','m'],['friend','f']])$(id).textContent=count?money(done.reduce((s,x)=>s+x[key],0)):'—';
  let mp=done.reduce((a,c)=>a+c.m+c.net,0),sp=done.reduce((a,c)=>a+c.f-c.net,0);
- $('net').textContent=count?settle(done.reduce((a,c)=>a+c.net,0)):'Review an order to see who owes whom';
+ $('net').textContent=count||payments.length?settle(outstanding(done)):'Review an order to see who owes whom';
  $('paidby').textContent=count?`${A} paid `+money(mp)+`   •   ${B} paid `+money(sp):'';
  $('progress').textContent=cur().items.filter(r=>r.owner).length+' of '+cur().items.length+' rows assigned';
  $('orderinfo').textContent=(cur().date||'No date yet')+'   ·   '+(isFinite(c.p)?money(c.p):'—');
@@ -96,8 +96,8 @@ function summary(){estimate();
  $('taxAmount').textContent=Number.isFinite(c.t)?money(c.t):'—';
  $('taxLine').textContent=Number.isFinite(c.t)?`Shared · ${A} `+money(c.mt)+` · ${B} `+money(c.st):'Check tax';
  for(let id of ['bulkM','bulkS','share'])$(id).disabled=!cur().items.some(r=>!r.owner);
- ledger(a);persist();
- $('export').disabled=!orders.some(o=>o.items.length);
+ ledger(a);drawPayments();persist();
+ $('export').disabled=!payments.length&&!orders.some(o=>o.items.length);
 }
 function change(reset=true){dirty=true;if(reset)cur().verified=$('verified').checked=false;summary()}
 function inp(v,fn,title){let el=document.createElement('input');el.value=v;el.setAttribute('aria-label',title);el.oninput=()=>{fn(el.value);change()};return el}
@@ -299,11 +299,16 @@ $('parse').onclick=()=>{
 };
 $('clear').onclick=()=>{$('paste').value=$('msg').textContent=''};
 function download(name,data,type){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
-$('save').onclick=()=>{download('ReceiptSplit.json',JSON.stringify(orders),'application/json')};
+$('save').onclick=()=>{download('ReceiptSplit.json',JSON.stringify([...orders,...payments]),'application/json')};
 $('load').onclick=()=>$('file').click();
 $('file').onchange=async ev=>{let f=ev.target.files[0];if(!f)return;try{let list=JSON.parse(await f.text());for(let o of list){for(let r of o.items){if(r.owner==='Friend')r.owner=`${B}`;if(r.owner==='Unassigned')r.owner=''}
  if(![`${A}`,`${B}`].includes(o.payer)){o.payer='';o.verified=false}o.auto=!!o.auto}if(!Array.isArray(list)||!list.length||!list.every(o=>Object.keys(fields).every(k=>typeof o[k]==='string')&&['gross','net'].includes(o.basis)&&typeof o.address==='boolean'&&typeof o.verified==='boolean'&&Array.isArray(o.items)&&o.items.every(r=>owners.includes(r.owner)&&['name','price','qty'].every(k=>typeof r[k]==='string'))))throw Error();
-if(confirm('Replace ALL shared orders for both people with this backup?')){orders=list;idx=0;dirty=false;render()}}catch{alert('Choose a valid Receipt Split Pro JSON backup.')}ev.target.value=''};
+const log=list.filter(paymentRow);
+if(!validLog(log))throw Error();
+if(!same(log.slice(0,payments.length),payments)){
+ alert('This backup omits or changes existing settlement history. Restore cancelled to keep the payment record intact.');ev.target.value='';return
+}
+if(confirm('Replace ALL shared orders for both people with this backup? Existing settlement history will be retained.')){payments=log;orders=list.filter(o=>!paymentRow(o));if(!orders.length)orders=[blank()];idx=0;dirty=false;render()}}catch{alert('Choose a valid Receipt Split Pro JSON backup.')}ev.target.value=''};
 $('export').onclick=()=>{
  let data=[['Order','Date','Row type','Item','Qty','Line USD','Owner','Final USD',`${A} USD`,`${B} USD`,'Status','Savings USD','Tax USD','Other USD','Prices','Paid by','Settlement',`${B} owes ${A} USD (negative reverses)`,`${A} tax USD`,`${B} tax USD`]];
  const usd=n=>isFinite(n)?(n/100).toFixed(2):'';
@@ -312,7 +317,8 @@ $('export').onclick=()=>{
  data.push([o.label,o.date,'Order total','','','','',usd(c.p),c.reason?'':usd(c.m),c.reason?'':usd(c.f),c.reason||'Reviewed',usd(cents(o.discount)),usd(cents(o.tax)),usd(cents(o.extra)),o.basis,o.payer,c.reason?'':settle(c.net),c.reason?'':usd(c.net)])}
  let reviewed=orders.map(calc).filter(c=>!c.reason);
  let combined=orders.map(calc).filter(c=>Number.isFinite(c.p));data.push(['All orders','','Receipt totals','','','','',usd(combined.reduce((n,c)=>n+c.p,0))]);
- if(reviewed.length){let net=reviewed.reduce((a,c)=>a+c.net,0);data.push(['Reviewed orders','','Net balance','','','','',...['p','m','f'].map(k=>usd(reviewed.reduce((n,c)=>n+c[k],0))),'','','','','','',settle(net),usd(net)])}
+ for(const r of payments)data.push([r.id,r.at,r.undo?'Reversal':'Payment',r.undo||'','','','','','','','Recorded','','','','',r.from,captionFor(r),usd(-r.amount)]);
+ if(reviewed.length||payments.length){let net=outstanding(reviewed);data.push(['Reviewed orders','','Net balance','','','','',...['p','m','f'].map(k=>usd(reviewed.reduce((n,c)=>n+c[k],0))),'','','','','','',settle(net),usd(net)])}
  let quote=x=>'"'+String(x).replace(/^(?!-\d+(?:\.\d+)?$)([\s]*[=+@-])/,"'$1").replace(/"/g,'""')+'"';
  download('ReceiptSplit.csv','\ufeff'+data.map(r=>r.map(quote).join(',')).join('\r\n'),'text/csv;charset=utf-8')
 };
@@ -324,7 +330,7 @@ const space=()=>db.from('receipt_space');
 const copy=x=>JSON.stringify(x);
 function stable(o){return Array.isArray(o)?o.map(stable):o&&typeof o==='object'?Object.fromEntries(Object.keys(o).sort().map(k=>[k,stable(o[k])])):o}
 const same=(a,b)=>copy(stable(a))===copy(stable(b));
-const content=()=>orders.length===1&&same(cur(),blank())?[]:orders;
+const content=()=>[...(orders.length===1&&same(cur(),blank())?[]:orders),...payments];
 // Keep the save state visible alongside the assignment controls.
 const saveBar=document.createElement('div');
 saveBar.style.cssText='position:sticky;bottom:0;z-index:2;background:#fff;border-top:1px solid #ceddd7;padding:12px 0;display:flex;align-items:center;gap:12px;flex-wrap:wrap';
@@ -348,6 +354,7 @@ fix.after(saveBar);
 $('verified').closest('label').hidden=true;
 let manual=false,failed=false,flight=null,writingNow=false;
 function saveState(){
+ paymentControls();
  const c=calc(cur());
  splitButton.textContent=manual?'Saving…':c.ready?'Save split':'Save draft';
  splitButton.disabled=manual||conflict||!cur().items.length;
@@ -390,7 +397,10 @@ splitButton.onclick=async()=>{
 };
 function show(remote){
  let label=cur().label;
- orders=remote.length?remote:[blank()];idx=Math.max(0,orders.findIndex(x=>x.label===label));
+ payments=remote.filter(paymentRow);
+ if(!validLog(payments))throw Error('Invalid settlement history');
+ const purchases=remote.filter(o=>!paymentRow(o));
+ orders=purchases.length?purchases:[blank()];idx=Math.max(0,orders.findIndex(x=>x.label===label));
  let paste=$('paste').value;render();$('paste').value=paste;
 }
 function pause(){
@@ -399,6 +409,7 @@ function pause(){
 }
 // Only merge disjoint item assignments on unchanged receipts.
 function combine(before,local,remote){
+ if(!same(before.filter(paymentRow),local.filter(paymentRow))||!same(before.filter(paymentRow),remote.filter(paymentRow)))return null;
  if(before.length!==local.length||before.length!==remote.length)return null;
  let next=structuredClone(remote);
  for(let i=0;i<before.length;i++){
@@ -452,6 +463,8 @@ async function syncOnce(force){
  data=check.data;
  failed=false;
  if(same(content(),data.receipts)){revision=data.revision;baseline=copy(content());return true}
+ const existing=JSON.parse(baseline).filter(paymentRow),incoming=data.receipts.filter(paymentRow);
+ if(!validLog(incoming)||!same(existing,incoming.slice(0,existing.length))){pause();return false}
  const next=copy(content())===baseline?data.receipts:combine(JSON.parse(baseline),content(),data.receipts);
  if(!next){pause();return false}
  revision=data.revision;baseline=copy(data.receipts);show(next);
@@ -714,4 +727,92 @@ function expenseDialog(old){
   orders[idx]=o;dirty=true;d.close();render();$('paste').value=paste;splitButton.onclick();
  };
  d.oninput=draft;draft();d.showModal()
+}
+
+// Payments are signed integer cents, separate from purchases. Positive means B paid A.
+let payments=[];
+const paymentRow=o=>o.kind==='settlement-v1';
+const paidNet=()=>payments.reduce((n,r)=>n+r.amount,0);
+function outstanding(reviewed){return reviewed.reduce((n,c)=>n+c.net,0)-paidNet()}
+function captionFor(r){
+ return r.undo?'Reversal of '+r.from+' → '+r.to+' · '+money(Math.abs(r.amount)):
+  r.from+' paid '+r.to+' '+money(Math.abs(r.amount))
+}
+function validLog(log){
+ const seen=new Map(),reversed=new Set();
+ for(const r of log){
+  if(!r.id||seen.has(r.id)||!Number.isFinite(Date.parse(r.at))||!Number.isSafeInteger(r.amount)||!r.amount||
+    typeof r.from!=='string'||typeof r.to!=='string'||!Array.isArray(r.snapshot)||
+    !r.snapshot.every(x=>typeof x.label==='string'&&['p','m','f'].every(k=>Number.isSafeInteger(x[k]))))return false;
+  if(r.undo){
+   const orig=seen.get(r.undo);
+   if(!orig||orig.undo||orig.amount!==-r.amount||reversed.has(r.undo))return false;
+   reversed.add(r.undo)
+  }
+  seen.set(r.id,r)
+ }
+ return true
+}
+const historyBox=document.createElement('section');
+historyBox.innerHTML=`<div class="bar"><h2>Settlement history</h2><button id="settleNow" class="primary">Mark as settled</button></div>
+<p id="paymentInfo" role="status"></p><div id="paymentList"></div>`;
+$('net').closest('section').after(historyBox);
+function paymentControls(){
+ const net=outstanding(orders.map(calc).filter(c=>!c.reason));
+ const blocked=!active||manual||dirty||conflict||failed;
+ $('settleNow').disabled=blocked||!net;
+ $('settleNow').textContent=net?'Mark as settled · '+money(Math.abs(net)):'Mark as settled';
+ for(const b of $('paymentList').querySelectorAll('button'))b.disabled=blocked;
+ $('paymentInfo').textContent=(blocked?'Waiting for shared save confirmation. ':
+ payments.length?payments.length+' entries saved. ':'No payments recorded. ')+
+ 'Record a payment only after money changes hands. The balance above accounts for payments. Spending totals stay cumulative.';
+}
+function drawPayments(){
+ const list=$('paymentList');list.replaceChildren();
+ const reversed=new Set(payments.map(r=>r.undo));
+ function put(parent,tag,text){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
+ for(const r of [...payments].reverse()){
+  const d=put(list,'details','');d.style.cssText='padding:12px 0;border-top:1px solid #dbe3df;overflow-wrap:anywhere';
+  const h=put(d,'summary',captionFor(r)+(reversed.has(r.id)?' (reversed)':'')+' · '+new Date(r.at).toLocaleString());
+  h.style.cursor='pointer';
+  if(r.undo){put(d,'p','Corrects the entry recorded '+new Date(payments.find(x=>x.id===r.undo).at).toLocaleString());continue}
+  put(d,'p',r.snapshot.length+' reviewed orders at payment time · '+money(r.snapshot.reduce((n,x)=>n+x.p,0))+' cumulative spending. Earlier payments are deducted from the balance.');
+  for(const x of r.snapshot)put(d,'div',x.label+' · '+x.payer+' paid '+money(x.p)+' · '+A+' '+money(x.m)+' · '+B+' '+money(x.f));
+  if(!reversed.has(r.id))put(d,'button','Reverse mistaken entry').onclick=()=>recordPayment(r)
+ }
+ paymentControls()
+}
+$('settleNow').onclick=()=>recordPayment();
+async function recordPayment(original){
+ if(manual||dirty||conflict||failed||!active)return;
+ if(flight){await flight;if(manual||dirty||conflict||failed||!active)return}
+ if(original&&(!payments.includes(original)||payments.some(r=>r.undo===original.id)))return;
+ const reviewed=orders.map(o=>({o,c:calc(o)})).filter(x=>!x.c.reason);
+ const amount=original?-original.amount:outstanding(reviewed.map(x=>x.c));
+ if(!amount)return;
+ const from=original?.from||(amount>0?B:A),to=original?.to||(amount>0?A:B);
+ const question=original?'Reverse “'+captionFor(original)+'” recorded '+new Date(original.at).toLocaleString()+'? The original and correction will both remain in history.':
+ 'Confirm that '+from+' already paid '+to+' '+money(Math.abs(amount))+'? This records the full balance after prior payments. Pending orders stay open. No money is transferred.';
+ if(!confirm(question))return;
+ const snapshot=original?[]:reviewed.map(({o,c})=>({label:o.label,date:o.date,payer:o.payer,p:c.p,m:c.m,f:c.f}));
+ const entry={...blank(),kind:'settlement-v1',id:crypto.randomUUID(),at:new Date().toISOString(),amount,from,to,snapshot,undo:original?.id||null};
+ manual=true;clearTimeout(timer);
+ // Commit before changing the displayed balance. A second session may have paid already.
+ const busy=document.createElement('dialog');
+ busy.textContent='Confirming payment history…';busy.oncancel=e=>e.preventDefault();
+ document.body.append(busy);busy.showModal();saveState();
+ let warning='';
+ try{
+  const outgoing=[...content(),entry];
+  const res=await space().update({receipts:outgoing,revision:revision+1})
+   .eq('id',1).eq('revision',revision).select('revision,receipts').maybeSingle();
+  if(res.error||!res.data||res.data.revision!==revision+1||!same(res.data.receipts,outgoing))throw Error();
+  payments.push(entry);revision=res.data.revision;baseline=copy(outgoing);failed=false;
+ }catch{
+  failed=true;
+  warning='The shared balance changed or the save could not be confirmed. Check settlement history before trying again.';
+ }finally{
+  busy.remove();manual=false;summary()
+ }
+ if(warning){await sync();alert(warning)}
 }
